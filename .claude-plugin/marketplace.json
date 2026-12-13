@@ -1,0 +1,13 @@
+{
+  "name": "gemini-rotation",
+  "owner": { "name": "miguelangelxramirez" },
+  "plugins": [
+    {
+      "name": "gemini-rotation",
+      "source": "./",
+      "description": "Run agy (Antigravity CLI) rotating across Google accounts when Gemini quota runs out.",
+      "version": "1.0.0",
+      "skills": ["./skills/gemini-rotation"]
+    }
+  ]
+}

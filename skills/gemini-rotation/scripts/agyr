@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""agyr: run agy (Antigravity CLI) rotating across several Google accounts when one runs out of Gemini quota.
+
+Usage:
+  agyr <same arguments as agy>   run with the first account that still has quota
+  agyr accounts                  status of each account (quota, reset time)
+  agyr login <n>                 add/refresh account n (2, 3, ...): you sign in in the browser
+  agyr remove <n>                forget account n
+  agyr reset [n]                 clear recorded quota blocks
+
+How it works: agy keeps its session in ONE macOS Keychain item (service "gemini", account "antigravity").
+agyr keeps each account's session in its own item (service "agyr", accounts "account2..N") and, under a lock so
+two calls never collide, swaps it into agy's slot before the call and puts account 1 back afterwards.
+Account 1 is always your normal agy session.
+
+When agy answers "Individual quota reached ... Resets in 41m23s" (HTTP 429), that account is blocked for that model
+until the reset time and the SAME request is retried with the next account. Exit code 75 = all accounts exhausted.
+
+MIT License. https://github.com/miguelangelxramirez/gemini-rotation
+"""
+import fcntl, json, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+BASE = Path(os.environ.get("AGYR_HOME", Path.home() / ".agyr"))
+STATE = BASE / "state.json"
+LOCK = BASE / "keychain.lock"
+AGY = os.environ.get("AGYR_AGY") or shutil.which("agy") or "/opt/homebrew/bin/agy"
+SLOT = tuple(os.environ.get("AGYR_SLOT", "gemini/antigravity").split("/", 1))          # where agy reads/writes its session
+STORE = os.environ.get("AGYR_STORE", "agyr")                            # our service: accounts account1..N
+QUOTA_RE = re.compile(r"Individual quota reached|RESOURCE_EXHAUSTED|\(ResourceExhausted, HTTP 429\)|code 429", re.I)
+RESET_RE = re.compile(r"Resets in ((?:\d+h)?(?:\d+m)?(?:\d+s)?)", re.I)
+AUTH_RE = re.compile(r"Waiting for authentication|not logged into Antigravity|authentication failed or timed out", re.I)
+DEFAULT_COOLDOWN = 60 * 60
+
+
+def log(msg):
+    print(f"[agyr] {msg}", file=sys.stderr, flush=True)
+
+
+# ---------- keychain (values are never printed) ----------
+def kc_get(service, account):
+    r = subprocess.run(["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+                       capture_output=True, text=True)
+    return r.stdout.rstrip("\n") if r.returncode == 0 and r.stdout else None
+
+
+def kc_set(service, account, value):
+    subprocess.run(["security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", value],
+                   capture_output=True, check=True)
+
+
+def kc_del(service, account):
+    subprocess.run(["security", "delete-generic-password", "-s", service, "-a", account], capture_output=True)
+
+
+def stored_accounts():
+    """Extra stored accounts (n >= 2), in order."""
+    out = []
+    for n in range(2, 10):
+        if kc_get(STORE, f"account{n}") is not None:
+            out.append(n)
+    return out
+
+
+class KeychainLock:
+    """Exclusive lock while agy's slot holds another account."""
+    def __enter__(self):
+        BASE.mkdir(parents=True, exist_ok=True)
+        self.f = open(LOCK, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ---------- quota state ----------
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except Exception:
+        return {}
+
+
+def save_state(st):
+    BASE.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False))
+    os.replace(tmp, STATE)
+
+
+def parse_duration(s):
+    secs = sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([hms])", s or ""))
+    return secs or DEFAULT_COOLDOWN
+
+
+def model_of(args):
+    for i, a in enumerate(args):
+        if a == "--model" and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--model="):
+            return a.split("=", 1)[1]
+    return "default"
+
+
+def blocked_until(st, n, model):
+    acc = st.get(str(n), {})
+    return max(acc.get(model, 0), acc.get("*", 0))
+
+
+def mark_blocked(n, model, out):
+    m = RESET_RE.search(out)
+    until = time.time() + parse_duration(m.group(1) if m else "")
+    st = load_state()
+    st.setdefault(str(n), {})[model] = until
+    save_state(st)
+    return until
+
+
+# ---------- execution ----------
+def run_agy(args):
+    stdin = None if not sys.stdin.isatty() else subprocess.DEVNULL
+    proc = subprocess.Popen([AGY, *args], stdin=stdin, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    buf = []
+    for line in proc.stdout:
+        buf.append(line)
+        if not QUOTA_RE.search(line):   # hide quota lines: we rotate instead
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    proc.wait()
+    return proc.returncode, "".join(buf)
+
+
+def run_with_account(n, args):
+    if n == 1:
+        return run_agy(args)
+    with KeychainLock():
+        main_token = kc_get(*SLOT)
+        if main_token is not None:
+            kc_set(STORE, "account1", main_token)      # back up account 1
+        other = kc_get(STORE, f"account{n}")
+        if other is None:
+            return 1, "not logged into Antigravity"
+        kc_set(*SLOT, other)
+        try:
+            return run_agy(args)
+        finally:
+            refreshed = kc_get(*SLOT)
+            if refreshed is not None:
+                kc_set(STORE, f"account{n}", refreshed)   # agy may have refreshed the session
+            if main_token is not None:
+                kc_set(*SLOT, main_token)
+            else:
+                kc_del(*SLOT)
+
+
+def run_main_locked(args):
+    # Account 1 also waits for the lock so it never starts while another account is in the slot.
+    with KeychainLock():
+        pass
+    return run_agy(args)
+
+
+# ---------- commands ----------
+def cmd_accounts():
+    st, now = load_state(), time.time()
+    for n in [1, *stored_accounts()]:
+        bloq = {m: t for m, t in st.get(str(n), {}).items() if t > now}
+        status = "available" if not bloq else ", ".join(
+            f"{m}: out of quota until {time.strftime('%H:%M', time.localtime(t))}" for m, t in bloq.items())
+        print(f"account {n}{' (default)' if n == 1 else ''}: {status}")
+    if not stored_accounts():
+        print("Only one account. Add another with: agyr login 2")
+    return 0
+
+
+def cmd_login(n):
+    if n < 2:
+        log("Account 1 is your normal agy session.")
+        return 1
+    with KeychainLock():
+        main_token = kc_get(*SLOT)
+        if main_token is not None:
+            kc_set(STORE, "account1", main_token)
+        kc_del(*SLOT)   # no session: agy will ask you to sign in in the browser
+        log(f"Sign in with the Google account you want as account {n}. "
+            "If the browser picks your usual account, choose \"Use another account\". Exit with /exit.")
+        try:
+            subprocess.call([AGY])
+            new = kc_get(*SLOT)
+            if new is None:
+                log("No sign-in happened: nothing saved.")
+                return 1
+            if main_token is not None and new == main_token:
+                log("Same session as account 1: not saved.")
+                return 1
+            kc_set(STORE, f"account{n}", new)
+            log(f"Account {n} saved.")
+            return 0
+        finally:
+            if main_token is not None:
+                kc_set(*SLOT, main_token)
+
+
+def cmd_remove(n):
+    kc_del(STORE, f"account{n}")
+    st = load_state(); st.pop(str(n), None); save_state(st)
+    log(f"Account {n} removed.")
+    return 0
+
+
+def cmd_reset(n=None):
+    st = load_state()
+    if n is None:
+        st = {}
+    else:
+        st.pop(str(n), None)
+    save_state(st)
+    log("Quota blocks cleared.")
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["accounts"]:
+        return cmd_accounts()
+    if argv[:1] == ["login"]:
+        return cmd_login(int(argv[1]) if len(argv) > 1 else 2)
+    if argv[:1] == ["remove"] and len(argv) > 1:
+        return cmd_remove(int(argv[1]))
+    if argv[:1] == ["reset"]:
+        return cmd_reset(int(argv[1]) if len(argv) > 1 else None)
+
+    model = model_of(argv)
+    accs = [1, *stored_accounts()]
+    st, now = load_state(), time.time()
+    tried, last_out = 0, ""
+    for n in accs:
+        if blocked_until(st, n, model) > now:
+            continue
+        tried += 1
+        if tried > 1:
+            log(f"Trying account {n}.")
+        rc, out = run_main_locked(argv) if n == 1 else run_with_account(n, argv)
+        last_out = out
+        if QUOTA_RE.search(out):
+            until = mark_blocked(n, model, out)
+            log(f"Account {n} out of quota for {model} until {time.strftime('%H:%M', time.localtime(until))}.")
+            continue
+        if n != 1 and AUTH_RE.search(out):
+            log(f"Account {n} lost its session: run `agyr login {n}` again. Moving on.")
+            continue
+        return rc
+    st = load_state()
+    soon = min((blocked_until(st, n, model) for n in accs), default=0)
+    if soon > time.time():
+        log(f"All accounts out of quota for {model}. The first one is back at "
+            f"{time.strftime('%H:%M', time.localtime(soon))}.")
+    else:
+        sys.stdout.write(last_out)
+    return 75
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
